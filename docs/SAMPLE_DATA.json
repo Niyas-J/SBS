@@ -1,0 +1,35 @@
+[
+  {
+    "type": "device_status",
+    "deviceId": "SBS-NANO-01",
+    "firmware": "2.0.0-usb",
+    "uptimeMs": 12400,
+    "monitoring": true
+  },
+  {
+    "type": "telemetry",
+    "seq": 1,
+    "ts": 12500,
+    "us1": 135,
+    "us2": 92,
+    "rain": { "wet": false, "raw": 918 },
+    "emergency": false,
+    "buzzer": false,
+    "battery": { "voltage": 3.98, "percent": 84 }
+  },
+  {
+    "type": "gps",
+    "status": "acquired",
+    "valid": true,
+    "lat": 28.6139,
+    "lng": 77.209,
+    "satellites": 8,
+    "hdop": 1.1
+  },
+  {
+    "type": "gsm",
+    "connected": true,
+    "registered": true,
+    "signal": 21
+  }
+]
