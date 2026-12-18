@@ -38,6 +38,8 @@ export class CommandCentreService extends EventEmitter {
   private simulation: SimulationEngine;
   private adapters: Record<string, HardwareGatewayAdapter>;
   private lastTelemetryPersistMs = 0;
+  private lastDemoObsAlert = false;
+  private lastDemoWetAlert = false;
 
   constructor(
     private readonly db: DatabaseService,
@@ -529,6 +531,55 @@ export class CommandCentreService extends EventEmitter {
         this.lastTelemetryPersistMs = nowMs;
         this.persistTelemetry('demo', demoState);
       }
+
+      const contacts =
+        this.config.emergencyContacts
+          .filter((c) => c.enabled)
+          .map((c) => maskPhoneNumber(c.phone))
+          .join(', ') || 'None configured';
+
+      const isObsWarn = demoState.obstacleStatus === 'warning';
+      if (isObsWarn && !this.lastDemoObsAlert) {
+        this.logActivity(
+          'demo',
+          'obstacle',
+          'warning',
+          `Simulated obstacle warning (US1=${demoState.us1DistanceCm}cm, US2=${demoState.us2DistanceCm}cm) — simulated alert queued for ${contacts}`,
+        );
+        this.db.insertSmsLog({
+          id: `sms_demo_obs_${Date.now()}`,
+          timestamp: new Date().toISOString(),
+          mode: 'demo',
+          simulated: true,
+          recipientMasked: contacts,
+          messagePreview: `[SIMULATED] Obstacle alert (no real SMS sent)`,
+          status: 'SIMULATED_LOGGED',
+          response: 'Demo Mode alert simulation',
+        });
+      }
+      this.lastDemoObsAlert = isObsWarn;
+
+      const isWet = Boolean(demoState.rainWet);
+      if (isWet && !this.lastDemoWetAlert) {
+        this.logActivity(
+          'demo',
+          'water',
+          'warning',
+          `Simulated water detection (ADC=${demoState.rainAnalog}) — simulated alert queued for ${contacts}`,
+        );
+        this.db.insertSmsLog({
+          id: `sms_demo_wet_${Date.now()}`,
+          timestamp: new Date().toISOString(),
+          mode: 'demo',
+          simulated: true,
+          recipientMasked: contacts,
+          messagePreview: `[SIMULATED] Water alert (no real SMS sent)`,
+          status: 'SIMULATED_LOGGED',
+          response: 'Demo Mode alert simulation',
+        });
+      }
+      this.lastDemoWetAlert = isWet;
+
       this.emit('telemetry', { mode: 'demo', state: demoState });
       this.emitUpdate();
     });
@@ -794,7 +845,26 @@ export class CommandCentreService extends EventEmitter {
               : msg.source === 'emergency'
                 ? 'emergency'
                 : 'sensor';
-        this.logActivity('live', cat, severity, msg.message);
+        const contacts =
+          this.config.emergencyContacts
+            .filter((c) => c.enabled)
+            .map((c) => maskPhoneNumber(c.phone))
+            .join(', ') || 'Configured in firmware';
+        const maskedMsg = msg.message.replace(/\+?\d[\d\s-]{7,15}\d/g, (m) => maskPhoneNumber(m));
+        if (/sms alert sent/i.test(msg.message)) {
+          this.liveState.gsm.lastSmsStatus = `Alert SMS sent to ${contacts}`;
+          this.db.insertSmsLog({
+            id: `sms_live_alert_${Date.now()}`,
+            timestamp: now,
+            mode: 'live',
+            simulated: false,
+            recipientMasked: contacts,
+            messagePreview: maskedMsg,
+            status: 'SENT_BY_SIM800L',
+            response: 'Arduino SIM800L alert dispatch',
+          });
+        }
+        this.logActivity('live', cat, severity, maskedMsg);
         break;
       }
 

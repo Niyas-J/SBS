@@ -37,15 +37,8 @@ export const DEFAULT_CONFIG: DeviceConfig = {
     {
       id: 'contact-1',
       name: 'Primary Caregiver',
-      phone: '+919876543210',
-      relation: 'Family Guardian',
-      enabled: true,
-    },
-    {
-      id: 'contact-2',
-      name: 'Secondary Contact',
-      phone: '+919811122233',
-      relation: 'Emergency Backup',
+      phone: '+918217469646',
+      relation: 'Primary Alert Contact',
       enabled: true,
     },
   ],

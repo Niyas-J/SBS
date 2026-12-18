@@ -217,8 +217,8 @@ class CloudDemoStore {
         {
           id: 'contact-1',
           name: 'Primary Caregiver',
-          phone: '+91••••••3210',
-          relation: 'Family Guardian',
+          phone: '+91••••••9646',
+          relation: 'Primary Alert Contact',
           enabled: true,
         },
       ],

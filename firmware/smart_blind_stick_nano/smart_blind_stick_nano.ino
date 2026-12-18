@@ -1,22 +1,16 @@
 /*
  * ============================================================================
- * SMART BLIND ASSISTANCE STICK - ARDUINO NANO FIRMWARE (v2.0.0)
+ * SMART BLIND ASSISTANCE STICK - ARDUINO NANO FIRMWARE (v2.1.1)
  * USB Serial JSON Lines Gateway Protocol (115200 baud)
+ * Optimized for ATmega328P (30KB Flash / 2KB SRAM)
  * ============================================================================
  *
- * LIBRARIES REQUIRED (Install via Arduino Library Manager):
+ * LIBRARIES REQUIRED:
  *   1. TinyGPSPlus by Mikal Hart
- *   2. ArduinoJson by Benoit Blanchon (v7.x or v6.x)
+ *   2. ArduinoJson by Benoit Blanchon (v7.x)
  *
- * IMPORTANT PIN MAPPING NOTE:
- *   Legacy project documentation and earlier sketches contained conflicting pin
- *   assignments and referenced D0/D1 for GPS/GSM.
- *   On Arduino Nano (ATmega328P), D0 (RX) and D1 (TX) are hardwired to the
- *   onboard USB-Serial bridge (CH340/FT232RL). NEVER connect GPS or GSM to D0/D1
- *   when using the USB Serial Gateway.
- *
- *   Verify your physical jumper wiring against the configurable #define block
- *   below before flashing and enabling hardware control.
+ * PIN MAPPING:
+ *   D0 / D1 -> RESERVED STRICTLY FOR USB HARDWARE SERIAL (115200 baud)
  */
 
 #include <SoftwareSerial.h>
@@ -26,15 +20,13 @@
 // ============================================================================
 // CONFIGURABLE PIN MAPPING (Verified Non-Conflicting Arduino Nano Layout)
 // ============================================================================
-// D0 & D1 -> RESERVED STRICTLY FOR USB HARDWARE SERIAL (115200 baud)
-
 #define PIN_US1_TRIG        2   // D2 -> Ultrasonic Sensor 1 Trigger
 #define PIN_US1_ECHO        3   // D3 -> Ultrasonic Sensor 1 Echo
 #define PIN_US2_TRIG        4   // D4 -> Ultrasonic Sensor 2 Trigger
 #define PIN_US2_ECHO        5   // D5 -> Ultrasonic Sensor 2 Echo
 
 #define PIN_RAIN_ANALOG     A0  // A0 -> Rain / Water Sensor Analog Output
-#define PIN_RAIN_DIGITAL    6   // D6 -> Rain / Water Sensor Digital Output (optional)
+#define PIN_RAIN_DIGITAL    6   // D6 -> Rain / Water Sensor Digital Output
 
 #define PIN_BUZZER          7   // D7 -> Piezo Buzzer Signal
 #define PIN_EMERGENCY_BTN   8   // D8 -> Emergency Push Button (INPUT_PULLUP, active LOW)
@@ -44,13 +36,12 @@
 #define PIN_GSM_RX          11  // D11 <- Connect to SIM800L TX
 #define PIN_GSM_TX          12  // D12 -> Connect to SIM800L RX
 
-// Set to -1 if no physical voltage divider is wired to A1 so firmware does not
-// emit fabricated battery measurements.
-#define PIN_BATTERY_SENSE   -1  // Change to A1 when voltage divider is installed
+// Set to -1 if no physical voltage divider is wired to A1
+#define PIN_BATTERY_SENSE   -1
 #define BATTERY_DIVIDER_RATIO 2.0f
 
-// Emergency phone number used ONLY for physical push-button emergencies
-const char* EMERGENCY_PHONE = "+919876543210";
+// Primary recipient for physical emergency & critical sensor SMS alerts
+char emergencyPhone[20] = "+918217469646";
 
 // ============================================================================
 // SERIAL & MODULE OBJECTS
@@ -62,40 +53,37 @@ TinyGPSPlus gps;
 // ============================================================================
 // CONFIGURABLE RUNTIME THRESHOLDS & TIMING
 // ============================================================================
-const char* DEVICE_ID = "SBS-NANO-01";
-const char* FW_VERSION = "2.0.0-usb";
-
 int safeDistanceCm = 100;
 int cautionDistanceCm = 50;
 int rainAnalogThreshold = 550;
 bool monitoringActive = true;
+bool smsAlertsEnabled = true;
 
-// Non-blocking timers (millis)
 unsigned long lastTelemetryMs = 0;
 unsigned long lastGpsReportMs = 0;
 unsigned long lastGsmCheckMs = 0;
 unsigned long lastBtnDebounceMs = 0;
+unsigned long lastObstacleSmsMs = 0;
+unsigned long lastWaterSmsMs = 0;
 
 const unsigned long TELEMETRY_INTERVAL_MS = 500;
 const unsigned long GPS_REPORT_INTERVAL_MS = 2000;
 const unsigned long GSM_CHECK_INTERVAL_MS = 10000;
+const unsigned long ALERT_SMS_COOLDOWN_MS = 60000UL;
 
-// Non-blocking buzzer state
 bool buzzerOverrideActive = false;
 unsigned long buzzerOverrideEndMs = 0;
 bool buzzerPinState = false;
 
-// Emergency button debounce state
 bool lastRawBtn = HIGH;
 bool emergencyTriggered = false;
 
-// GSM cached telemetry
 bool gsmConnected = false;
 bool gsmRegistered = false;
 int gsmSignalCsq = -1;
 
-// Incoming USB serial JSON line buffer
-String usbRxBuffer = "";
+char usbRxBuffer[160];
+uint8_t usbRxLen = 0;
 unsigned long telemetrySeq = 0;
 
 // ============================================================================
@@ -108,201 +96,224 @@ long readUltrasonicCm(int trigPin, int echoPin) {
   delayMicroseconds(10);
   digitalWrite(trigPin, LOW);
 
-  // 20ms timeout (~340 cm max) keeps loop responsive and non-blocking
   unsigned long duration = pulseIn(echoPin, HIGH, 20000UL);
   if (duration == 0) {
-    return -1; // Out of range / disconnected
+    return -1;
   }
   return (long)(duration * 0.0343f / 2.0f);
 }
 
 // ============================================================================
-// HELPER: SEND JSON LINE OVER USB SERIAL
+// LOW-RAM JSON LINES EMITTERS (FLASH-BACKED WITH F())
 // ============================================================================
-void sendAck(const char* id, bool ok, const char* cmd, const char* message) {
-  JsonDocument doc;
-  doc["type"] = "ack";
-  doc["id"] = id;
-  doc["ok"] = ok;
-  doc["cmd"] = cmd;
-  doc["message"] = message;
-  serializeJson(doc, Serial);
-  Serial.println();
+void sendAck(const char* id, bool ok, const char* cmd, const __FlashStringHelper* message) {
+  Serial.print(F("{\"type\":\"ack\",\"id\":\""));
+  Serial.print(id);
+  Serial.print(F("\",\"ok\":"));
+  Serial.print(ok ? F("true") : F("false"));
+  Serial.print(F(",\"cmd\":\""));
+  Serial.print(cmd);
+  Serial.print(F("\",\"message\":\""));
+  Serial.print(message);
+  Serial.println(F("\"}"));
+}
+
+void sendAlert(const __FlashStringHelper* source, const __FlashStringHelper* level, const __FlashStringHelper* message) {
+  Serial.print(F("{\"type\":\"alert\",\"source\":\""));
+  Serial.print(source);
+  Serial.print(F("\",\"level\":\""));
+  Serial.print(level);
+  Serial.print(F("\",\"message\":\""));
+  Serial.print(message);
+  Serial.println(F("\"}"));
 }
 
 void sendDeviceStatus() {
-  JsonDocument doc;
-  doc["type"] = "device_status";
-  doc["deviceId"] = DEVICE_ID;
-  doc["firmware"] = FW_VERSION;
-  doc["uptimeMs"] = millis();
-  doc["monitoring"] = monitoringActive;
-  JsonObject thresholds = doc["thresholds"].to<JsonObject>();
-  thresholds["safeCm"] = safeDistanceCm;
-  thresholds["cautionCm"] = cautionDistanceCm;
-  thresholds["rainThreshold"] = rainAnalogThreshold;
-  serializeJson(doc, Serial);
-  Serial.println();
+  Serial.print(F("{\"type\":\"device_status\",\"deviceId\":\"SBS-NANO-01\",\"firmware\":\"2.1.1-usb\",\"uptimeMs\":"));
+  Serial.print(millis());
+  Serial.print(F(",\"monitoring\":"));
+  Serial.print(monitoringActive ? F("true") : F("false"));
+  Serial.print(F(",\"thresholds\":{\"safeCm\":"));
+  Serial.print(safeDistanceCm);
+  Serial.print(F(",\"cautionCm\":"));
+  Serial.print(cautionDistanceCm);
+  Serial.print(F(",\"rainThreshold\":"));
+  Serial.print(rainAnalogThreshold);
+  Serial.println(F("}}"));
 }
 
 void sendGpsReport() {
-  JsonDocument doc;
-  doc["type"] = "gps";
   bool hasFix = gps.location.isValid() && gps.location.age() < 10000;
+  Serial.print(F("{\"type\":\"gps\",\"status\":\""));
   if (hasFix) {
-    doc["status"] = "acquired";
-    doc["valid"] = true;
-    doc["lat"] = gps.location.lat();
-    doc["lng"] = gps.location.lng();
+    Serial.print(F("acquired\",\"valid\":true,\"lat\":"));
+    Serial.print(gps.location.lat(), 6);
+    Serial.print(F(",\"lng\":"));
+    Serial.print(gps.location.lng(), 6);
   } else if (gps.charsProcessed() > 10) {
-    doc["status"] = "searching";
-    doc["valid"] = false;
+    Serial.print(F("searching\",\"valid\":false"));
   } else {
-    doc["status"] = "unavailable";
-    doc["valid"] = false;
+    Serial.print(F("unavailable\",\"valid\":false"));
   }
   if (gps.satellites.isValid()) {
-    doc["satellites"] = gps.satellites.value();
+    Serial.print(F(",\"satellites\":"));
+    Serial.print(gps.satellites.value());
   }
   if (gps.hdop.isValid()) {
-    doc["hdop"] = gps.hdop.hdop();
+    Serial.print(F(",\"hdop\":"));
+    Serial.print(gps.hdop.hdop(), 2);
   }
-  serializeJson(doc, Serial);
-  Serial.println();
+  Serial.println(F("}"));
 }
 
 // ============================================================================
-// HELPER: SIM800L AT COMMAND & STATUS (NON-BLOCKING BOUNDED WAIT)
+// SIM800L AT COMMAND & SMS DISPATCH
 // ============================================================================
-String sendAtCommand(const char* cmd, unsigned long waitMs) {
+void sendAtCommandBuf(const __FlashStringHelper* cmd, unsigned long waitMs, char* outBuf, size_t outSize) {
   gsmSerial.listen();
   while (gsmSerial.available()) gsmSerial.read();
   gsmSerial.println(cmd);
 
-  String resp = "";
+  size_t idx = 0;
   unsigned long start = millis();
   while (millis() - start < waitMs) {
     while (gsmSerial.available()) {
       char c = (char)gsmSerial.read();
-      resp += c;
+      if (idx + 1 < outSize) {
+        outBuf[idx++] = c;
+      }
     }
   }
-  // Immediately restore GPS listening so NMEA parsing stays active
+  outBuf[idx] = '\0';
   gpsSerial.listen();
-  return resp;
 }
 
 void pollGsmStatus() {
-  String atResp = sendAtCommand("AT", 300);
-  gsmConnected = (atResp.indexOf("OK") != -1);
+  char resp[72];
+  sendAtCommandBuf(F("AT"), 300, resp, sizeof(resp));
+  gsmConnected = (strstr(resp, "OK") != nullptr);
 
   if (gsmConnected) {
-    String creg = sendAtCommand("AT+CREG?", 350);
-    gsmRegistered = (creg.indexOf(",1") != -1 || creg.indexOf(",5") != -1);
+    sendAtCommandBuf(F("AT+CREG?"), 350, resp, sizeof(resp));
+    gsmRegistered = (strstr(resp, ",1") != nullptr || strstr(resp, ",5") != nullptr);
 
-    String csq = sendAtCommand("AT+CSQ", 350);
-    int idx = csq.indexOf("+CSQ:");
-    if (idx != -1) {
-      int comma = csq.indexOf(',', idx);
-      if (comma != -1) {
-        int val = csq.substring(idx + 5, comma).toInt();
-        gsmSignalCsq = (val >= 0 && val <= 31) ? val : -1;
-      }
+    sendAtCommandBuf(F("AT+CSQ"), 350, resp, sizeof(resp));
+    char* ptr = strstr(resp, "+CSQ:");
+    if (ptr != nullptr) {
+      int val = atoi(ptr + 5);
+      gsmSignalCsq = (val >= 0 && val <= 31) ? val : -1;
     }
   } else {
     gsmRegistered = false;
     gsmSignalCsq = -1;
   }
 
-  JsonDocument doc;
-  doc["type"] = "gsm";
-  doc["connected"] = gsmConnected;
-  doc["registered"] = gsmRegistered;
+  Serial.print(F("{\"type\":\"gsm\",\"connected\":"));
+  Serial.print(gsmConnected ? F("true") : F("false"));
+  Serial.print(F(",\"registered\":"));
+  Serial.print(gsmRegistered ? F("true") : F("false"));
   if (gsmSignalCsq >= 0) {
-    doc["signal"] = gsmSignalCsq;
+    Serial.print(F(",\"signal\":"));
+    Serial.print(gsmSignalCsq);
   }
-  serializeJson(doc, Serial);
-  Serial.println();
+  Serial.println(F("}"));
 }
 
-// ============================================================================
-// EMERGENCY WORKFLOW (REAL HARDWARE BUTTON ONLY - NEVER FOR SIMULATED CMDS)
-// ============================================================================
-void emitEmergencyStage(const char* stage, bool active, bool simulated, const char* smsStatus) {
-  JsonDocument doc;
-  doc["type"] = "emergency";
-  doc["stage"] = stage;
-  doc["active"] = active;
-  doc["simulated"] = simulated;
-  if (gps.location.isValid()) {
-    doc["gpsValid"] = true;
-    doc["lat"] = gps.location.lat();
-    doc["lng"] = gps.location.lng();
-  } else {
-    doc["gpsValid"] = false;
-  }
-  doc["smsStatus"] = smsStatus;
-  serializeJson(doc, Serial);
-  Serial.println();
-}
-
-void handlePhysicalEmergency() {
-  emitEmergencyStage("button_pressed", true, false, "Physical SOS button pressed");
-  emitEmergencyStage("gps_requested", true, false, "Checking NEO-6M coordinates");
-  emitEmergencyStage("gps_validated", true, false, gps.location.isValid() ? "Valid coordinates ready" : "GPS fix unavailable");
-
+bool sendRealSmsWithLocation(const __FlashStringHelper* alertPrefix) {
   if (!gsmConnected || !gsmRegistered) {
-    emitEmergencyStage("sms_failed", true, false, "SIM800L not registered on cellular network");
-    return;
+    return false;
   }
 
-  emitEmergencyStage("sms_sending", true, false, "Dispatching SMS via SIM800L...");
   gsmSerial.listen();
-  gsmSerial.println("AT+CMGF=1");
+  gsmSerial.println(F("AT+CMGF=1"));
   delay(200);
-  gsmSerial.print("AT+CMGS=\"");
-  gsmSerial.print(EMERGENCY_PHONE);
-  gsmSerial.println("\"");
+  gsmSerial.print(F("AT+CMGS=\""));
+  gsmSerial.print(emergencyPhone);
+  gsmSerial.println(F("\""));
   delay(300);
-  gsmSerial.print("EMERGENCY ALERT: Smart Blind Assistance user needs help.");
+
+  gsmSerial.print(alertPrefix);
   if (gps.location.isValid()) {
-    gsmSerial.print(" Location: https://maps.google.com/?q=");
+    gsmSerial.print(F(" Location: https://maps.google.com/?q="));
     gsmSerial.print(gps.location.lat(), 6);
-    gsmSerial.print(",");
+    gsmSerial.print(F(","));
     gsmSerial.print(gps.location.lng(), 6);
   } else {
-    gsmSerial.print(" GPS location currently unavailable.");
+    gsmSerial.print(F(" GPS location currently unavailable."));
   }
   gsmSerial.write(26); // CTRL+Z
 
-  String smsResp = "";
+  char smsResp[72];
+  size_t idx = 0;
   unsigned long start = millis();
   while (millis() - start < 2500) {
-    while (gsmSerial.available()) smsResp += (char)gsmSerial.read();
+    while (gsmSerial.available()) {
+      char c = (char)gsmSerial.read();
+      if (idx + 1 < sizeof(smsResp)) {
+        smsResp[idx++] = c;
+      }
+    }
   }
+  smsResp[idx] = '\0';
   gpsSerial.listen();
 
-  if (smsResp.indexOf("OK") != -1 || smsResp.indexOf("+CMGS:") != -1) {
-    emitEmergencyStage("sms_sent", true, false, "SIM800L confirmed SMS transmission");
+  return (strstr(smsResp, "OK") != nullptr || strstr(smsResp, "+CMGS:") != nullptr);
+}
+
+// ============================================================================
+// EMERGENCY WORKFLOW (REAL HARDWARE BUTTON ONLY)
+// ============================================================================
+void emitEmergencyStage(const __FlashStringHelper* stage, bool active, bool simulated, const __FlashStringHelper* smsStatus) {
+  Serial.print(F("{\"type\":\"emergency\",\"stage\":\""));
+  Serial.print(stage);
+  Serial.print(F("\",\"active\":"));
+  Serial.print(active ? F("true") : F("false"));
+  Serial.print(F(",\"simulated\":"));
+  Serial.print(simulated ? F("true") : F("false"));
+  if (gps.location.isValid()) {
+    Serial.print(F(",\"gpsValid\":true,\"lat\":"));
+    Serial.print(gps.location.lat(), 6);
+    Serial.print(F(",\"lng\":"));
+    Serial.print(gps.location.lng(), 6);
   } else {
-    emitEmergencyStage("sms_failed", true, false, "No SMS delivery confirmation from SIM800L");
+    Serial.print(F(",\"gpsValid\":false"));
+  }
+  Serial.print(F(",\"smsStatus\":\""));
+  Serial.print(smsStatus);
+  Serial.println(F("\"}"));
+}
+
+void handlePhysicalEmergency() {
+  emitEmergencyStage(F("button_pressed"), true, false, F("Physical SOS button pressed"));
+  emitEmergencyStage(F("gps_requested"), true, false, F("Checking NEO-6M coordinates"));
+  emitEmergencyStage(
+    F("gps_validated"),
+    true,
+    false,
+    gps.location.isValid() ? F("Valid coordinates ready") : F("GPS fix unavailable")
+  );
+
+  if (!gsmConnected || !gsmRegistered) {
+    emitEmergencyStage(F("sms_failed"), true, false, F("SIM800L not registered on cellular network"));
+    return;
+  }
+
+  emitEmergencyStage(F("sms_sending"), true, false, F("Dispatching SMS to +918217469646..."));
+  if (sendRealSmsWithLocation(F("EMERGENCY ALERT: Smart Blind Assistance user needs help."))) {
+    emitEmergencyStage(F("sms_sent"), true, false, F("SIM800L confirmed SMS to +918217469646"));
+  } else {
+    emitEmergencyStage(F("sms_failed"), true, false, F("No SMS delivery confirmation from SIM800L"));
   }
 }
 
 // ============================================================================
 // INCOMING USB COMMAND PROCESSOR
 // ============================================================================
-void handleIncomingCommandLine(const String& line) {
+void handleIncomingCommandLine(const char* line) {
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, line);
   if (err) {
-    JsonDocument alertDoc;
-    alertDoc["type"] = "alert";
-    alertDoc["source"] = "system";
-    alertDoc["level"] = "warning";
-    alertDoc["message"] = "Rejected malformed command JSON";
-    serializeJson(alertDoc, Serial);
-    Serial.println();
+    sendAlert(F("system"), F("warning"), F("Rejected malformed command JSON"));
     return;
   }
 
@@ -313,35 +324,35 @@ void handleIncomingCommandLine(const String& line) {
   }
 
   if (strcmp(cmd, "PING") == 0) {
-    sendAck(id, true, cmd, "PONG from Arduino Nano");
+    sendAck(id, true, cmd, F("PONG from Arduino Nano"));
   } else if (strcmp(cmd, "GET_STATUS") == 0) {
     sendDeviceStatus();
     sendGpsReport();
-    sendAck(id, true, cmd, "Device status reported");
+    pollGsmStatus();
+    sendAck(id, true, cmd, F("Device status, GPS, and GSM reported"));
   } else if (strcmp(cmd, "REQUEST_GPS") == 0) {
     sendGpsReport();
-    sendAck(id, true, cmd, "GPS status emitted");
+    sendAck(id, true, cmd, F("GPS status emitted"));
   } else if (strcmp(cmd, "BUZZER_TEST") == 0) {
     int freq = doc["params"]["frequencyHz"] | 2400;
     int dur = doc["params"]["durationMs"] | 500;
     buzzerOverrideActive = true;
     buzzerOverrideEndMs = millis() + (unsigned long)dur;
     tone(PIN_BUZZER, freq, dur);
-    sendAck(id, true, cmd, "Buzzer test pulse triggered");
+    sendAck(id, true, cmd, F("Buzzer test pulse triggered"));
   } else if (strcmp(cmd, "SET_THRESHOLD") == 0) {
     if (!doc["params"]["safeCm"].isNull()) safeDistanceCm = doc["params"]["safeCm"];
     if (!doc["params"]["cautionCm"].isNull()) cautionDistanceCm = doc["params"]["cautionCm"];
     if (!doc["params"]["rainThreshold"].isNull()) rainAnalogThreshold = doc["params"]["rainThreshold"];
-    sendAck(id, true, cmd, "Thresholds updated on controller");
+    sendAck(id, true, cmd, F("Thresholds updated on controller"));
   } else if (strcmp(cmd, "SET_MONITORING") == 0) {
     monitoringActive = doc["params"]["active"] | true;
-    sendAck(id, true, cmd, monitoringActive ? "Monitoring enabled" : "Monitoring paused");
+    sendAck(id, true, cmd, monitoringActive ? F("Monitoring enabled") : F("Monitoring paused"));
   } else if (strcmp(cmd, "EMERGENCY_TEST") == 0) {
-    // NEVER send a real SMS for EMERGENCY_TEST
-    emitEmergencyStage("sms_sent", false, true, "Simulated controller emergency test (NO real SMS sent)");
-    sendAck(id, true, cmd, "Simulated emergency test completed without real SMS");
+    emitEmergencyStage(F("sms_sent"), false, true, F("Simulated controller emergency test (NO real SMS sent)"));
+    sendAck(id, true, cmd, F("Simulated emergency test completed without real SMS"));
   } else {
-    sendAck(id, false, cmd, "Unknown command");
+    sendAck(id, false, cmd, F("Unknown command"));
   }
 }
 
@@ -349,14 +360,14 @@ void pollUsbSerial() {
   while (Serial.available()) {
     char c = (char)Serial.read();
     if (c == '\n') {
-      usbRxBuffer.trim();
-      if (usbRxBuffer.length() > 0) {
+      usbRxBuffer[usbRxLen] = '\0';
+      if (usbRxLen > 0) {
         handleIncomingCommandLine(usbRxBuffer);
       }
-      usbRxBuffer = "";
+      usbRxLen = 0;
     } else if (c != '\r') {
-      if (usbRxBuffer.length() < 256) {
-        usbRxBuffer += c;
+      if (usbRxLen + 1 < sizeof(usbRxBuffer)) {
+        usbRxBuffer[usbRxLen++] = c;
       }
     }
   }
@@ -381,6 +392,7 @@ void setup() {
   gpsSerial.listen();
 
   sendDeviceStatus();
+  pollGsmStatus();
 }
 
 void loop() {
@@ -406,7 +418,7 @@ void loop() {
       handlePhysicalEmergency();
     } else if (rawBtn == HIGH && emergencyTriggered) {
       emergencyTriggered = false;
-      emitEmergencyStage("cleared", false, false, "Emergency button released");
+      emitEmergencyStage(F("cleared"), false, false, F("Emergency button released"));
     }
   }
 
@@ -415,7 +427,7 @@ void loop() {
     buzzerOverrideActive = false;
   }
 
-  // 5. Periodic Non-Blocking Telemetry (keeps obstacle detection active during GPS acquisition!)
+  // 5. Periodic Non-Blocking Telemetry
   if (monitoringActive && (now - lastTelemetryMs >= TELEMETRY_INTERVAL_MS)) {
     lastTelemetryMs = now;
 
@@ -435,32 +447,49 @@ void loop() {
       }
     }
 
-    JsonDocument doc;
-    doc["type"] = "telemetry";
-    doc["seq"] = ++telemetrySeq;
-    doc["ts"] = now;
+    if (smsAlertsEnabled && gsmConnected && gsmRegistered) {
+      if (dangerObstacle && (now - lastObstacleSmsMs >= ALERT_SMS_COOLDOWN_MS)) {
+        lastObstacleSmsMs = now;
+        if (sendRealSmsWithLocation(F("OBSTACLE ALERT: Close obstacle detected ahead."))) {
+          sendAlert(F("obstacle"), F("warning"), F("Obstacle SMS alert sent to +918217469646"));
+        }
+      }
+      if (isWet && (now - lastWaterSmsMs >= ALERT_SMS_COOLDOWN_MS)) {
+        lastWaterSmsMs = now;
+        if (sendRealSmsWithLocation(F("WATER ALERT: Wet surface / rain detected."))) {
+          sendAlert(F("water"), F("warning"), F("Water SMS alert sent to +918217469646"));
+        }
+      }
+    }
 
-    if (us1 >= 0) doc["us1"] = us1; else doc["us1"] = nullptr;
-    if (us2 >= 0) doc["us2"] = us2; else doc["us2"] = nullptr;
-
-    JsonObject rainObj = doc["rain"].to<JsonObject>();
-    rainObj["wet"] = isWet;
-    rainObj["raw"] = rainRaw;
-
-    doc["emergency"] = emergencyTriggered;
-    doc["buzzer"] = buzzerPinState || buzzerOverrideActive;
+    Serial.print(F("{\"type\":\"telemetry\",\"seq\":"));
+    Serial.print(++telemetrySeq);
+    Serial.print(F(",\"ts\":"));
+    Serial.print(now);
+    Serial.print(F(",\"us1\":"));
+    if (us1 >= 0) Serial.print(us1); else Serial.print(F("null"));
+    Serial.print(F(",\"us2\":"));
+    if (us2 >= 0) Serial.print(us2); else Serial.print(F("null"));
+    Serial.print(F(",\"rain\":{\"wet\":"));
+    Serial.print(isWet ? F("true") : F("false"));
+    Serial.print(F(",\"raw\":"));
+    Serial.print(rainRaw);
+    Serial.print(F("},\"emergency\":"));
+    Serial.print(emergencyTriggered ? F("true") : F("false"));
+    Serial.print(F(",\"buzzer\":"));
+    Serial.print((buzzerPinState || buzzerOverrideActive) ? F("true") : F("false"));
 
     if (PIN_BATTERY_SENSE >= 0) {
       int rawBat = analogRead(PIN_BATTERY_SENSE);
       float voltage = (rawBat / 1023.0f) * 5.0f * BATTERY_DIVIDER_RATIO;
       int pct = constrain((int)(((voltage - 3.2f) / 1.0f) * 100.0f), 0, 100);
-      JsonObject bat = doc["battery"].to<JsonObject>();
-      bat["voltage"] = serialized(String(voltage, 2));
-      bat["percent"] = pct;
+      Serial.print(F(",\"battery\":{\"voltage\":"));
+      Serial.print(voltage, 2);
+      Serial.print(F(",\"percent\":"));
+      Serial.print(pct);
+      Serial.print(F("}"));
     }
-
-    serializeJson(doc, Serial);
-    Serial.println();
+    Serial.println(F("}"));
   }
 
   // 6. Periodic GPS & GSM Reports
