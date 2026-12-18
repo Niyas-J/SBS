@@ -1,4 +1,6 @@
 import { EventEmitter } from 'node:events';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { SerialPort } from 'serialport';
 import {
   IncomingSerialMessageSchema,
@@ -33,10 +35,38 @@ export interface SerialTransportProvider {
   createTransport(path: string, baudRate: number): SerialTransport;
 }
 
+const execFileAsync = promisify(execFile);
+
+async function getWindowsActiveComPorts(): Promise<Set<string> | null> {
+  if (process.platform !== 'win32') return null;
+  try {
+    const { stdout } = await execFileAsync('reg', [
+      'query',
+      'HKLM\\HARDWARE\\DEVICEMAP\\SERIALCOMM',
+    ]);
+    const active = new Set<string>();
+    const matches = stdout.match(/\bCOM\d+\b/gi) ?? [];
+    for (const m of matches) {
+      active.add(m.toUpperCase());
+    }
+    return active;
+  } catch {
+    return null;
+  }
+}
+
 class NodeSerialPortProvider implements SerialTransportProvider {
   async listPorts(): Promise<SerialPortInfoItem[]> {
-    const ports = await SerialPort.list();
-    return ports.map((p) => {
+    const [ports, activeWinPorts] = await Promise.all([
+      SerialPort.list(),
+      getWindowsActiveComPorts(),
+    ]);
+    const filtered =
+      activeWinPorts !== null
+        ? ports.filter((p) => activeWinPorts.has(p.path.toUpperCase()))
+        : ports;
+
+    return filtered.map((p) => {
       const record = p as unknown as Record<string, unknown>;
       return {
         path: p.path,
@@ -154,14 +184,17 @@ export class SerialManager extends EventEmitter {
     await new Promise<void>((resolve, reject) => {
       transport.open((err) => {
         if (err) {
+          const msg = /file not found/i.test(err.message)
+            ? `${cleanPath} is not physically connected. Plug in the Arduino Nano USB data cable and click Refresh.`
+            : err.message;
           this.status.connecting = false;
           this.status.connected = false;
-          this.status.lastError = err.message;
+          this.status.lastError = msg;
           this.detachTransport(transport);
           this.transport = null;
-          this.emit('error_event', err.message);
+          this.emit('error_event', msg);
           this.emit('status', this.getStatus());
-          reject(err);
+          reject(new Error(msg));
           return;
         }
         this.status.connecting = false;
